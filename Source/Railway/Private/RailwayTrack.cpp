@@ -13,11 +13,12 @@
 
 namespace Railway::Placement
 {
-void ApplyPose(AActor& Actor, const FTransform& Pose, double PositionTolerance, double RotationTolerance)
+bool ApplyPose(AActor& Actor, const FTransform& Pose, double PositionTolerance, double RotationTolerance)
 {
     if (!Actor.GetActorLocation().Equals(Pose.GetLocation(), PositionTolerance) ||
         !Actor.GetActorQuat().Equals(Pose.GetRotation(), RotationTolerance))
-        Actor.SetActorLocationAndRotation(Pose.GetLocation(), Pose.GetRotation());
+        return Actor.SetActorLocationAndRotation(Pose.GetLocation(), Pose.GetRotation());
+    return false;
 }
 }
 

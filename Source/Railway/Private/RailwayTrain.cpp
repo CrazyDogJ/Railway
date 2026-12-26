@@ -5,6 +5,7 @@
 #include "Components/StaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
+#include "ProfilingDebugging/CpuProfilerTrace.h"
 #include "Railway.h"
 #include "RailwayRouteGeometry.h"
 #include "RailwayRoutePlanner.h"
@@ -76,6 +77,11 @@ bool ARailwayTrain::GetPreviewLocation_Implementation(FRailwayLeg& PreviewLeg, d
     return Data->Network.Edges.IsValidIndex(PreviewLeg.EdgeIndex);
 }
 
+void ARailwayTrain::OnTrainPoseUpdated_Implementation(const FTransform& TrainTransform)
+{
+    UpdatePreviewRotation();
+}
+
 bool ARailwayTrain::UpdatePreviewRotation_Implementation()
 {
     return true;
@@ -96,18 +102,17 @@ void ARailwayTrain::PostUnregisterAllComponents()
     Super::PostUnregisterAllComponents();
 }
 
-void ARailwayTrain::RefreshPreview()
+void ARailwayTrain::RefreshPreview(bool bForceNotify)
 {
     FEditorScriptExecutionGuard ScriptGuard;
     FRailwayLeg First;
     double Local = 0;
     const ARailwayDataActor* Data = GetRailwayData();
     if (!Data || !GetPreviewLocation(First, Local) || !Data->Network.Edges.IsValidIndex(First.EdgeIndex)) return;
-    UpdatePreviewRotation();
     const FRailwayEdge& Edge = Data->Network.Edges[First.EdgeIndex];
     FTransform Pose;
     if (Data->SampleTrack({Edge.TrackIndex, Local}, Edge.IsReverse(), Pose))
-        Railway::Placement::ApplyPose(*this, Pose);
+        ApplyTrainPose(Pose, bForceNotify);
 }
 
 void ARailwayTrain::OnConstruction(const FTransform& Transform)
@@ -129,6 +134,7 @@ void ARailwayTrain::BeginPlay()
         bWaitingForRailwayData = !GetRailwayData();
         if (!bWaitingForRailwayData) StartRoute();
     }
+    if (ActivePlan.Sections.IsEmpty()) OnTrainPoseUpdated(GetActorTransform());
 }
 
 void ARailwayTrain::EndPlay(const EEndPlayReason::Type Reason)
@@ -196,6 +202,7 @@ void ARailwayTrain::InstallPlan(FRailwayPlan&& Plan)
 
 void ARailwayTrain::ResetPlan(ERailwayState NewState)
 {
+    bPosePending = false;
     InstallPlan(FRailwayPlan());
     SectionEnds.Reset();
     ResetMotion();
@@ -281,8 +288,11 @@ void ARailwayTrain::ActivatePlan(FRailwayPreparedPlan&& Prepared, int32 StopCurs
     Leg = Prepared.StartSection;
     NextStop = StopCursor;
     CurrentStation = GetStationForState(NewState);
-    Railway::Placement::ApplyPose(*this, Prepared.StartPose);
-    UpdateVelocity();
+    // An arrival/leave delegate may replace the service inside a substep.
+    const uint32 Revision = ActivePlan.NetworkRevision;
+    if (bDeferringPose) bPosePending = true;
+    else ApplyTrainPose(Prepared.StartPose, true);
+    if (ActivePlan.NetworkRevision != Revision) return;
     SetState(NewState);
     PublishMoveState(true);
 }
@@ -394,16 +404,16 @@ bool ARailwayTrain::SampleRoute(double RouteDistance, int32& SectionIndex, doubl
     return Railway::Geometry::Sample(GetRailwayData(), ActivePlan, SectionEnds, RouteDistance, SectionIndex, TrackDistance, Pose);
 }
 
-bool ARailwayTrain::UpdatePose()
+bool ARailwayTrain::UpdateRouteSection()
 {
-    FTransform Pose;
     double TrackDistance;
     const int32 Previous = Leg;
-    if (!SampleRoute(Distance, Leg, TrackDistance, Pose))
-        return FailRoute(FString::Printf(TEXT("Cannot sample active route at %.2f cm: check track identity, geometry and connections"), Distance));
+    const ARailwayDataActor* Data = GetRailwayData();
+    if (!Data || !Railway::Geometry::Locate(Data->Network, ActivePlan, SectionEnds, Distance, Leg, TrackDistance))
+        return FailRoute(FString::Printf(TEXT("Cannot locate active route at %.2f cm"), Distance));
     if (Previous != Leg && IsInService() && ActivePlan.Sections.IsValidIndex(Previous))
     {
-        const auto& N = GetRailwayData()->Network;
+        const auto& N = Data->Network;
         const int32 StepIndex = Leg > Previous ? 1 : -1;
         for (int32 I = Previous; I != Leg; I += StepIndex)
         {
@@ -413,9 +423,105 @@ bool ARailwayTrain::UpdatePose()
             RememberExit(N, To ^ 1, From ^ 1);
         }
     }
-    Railway::Placement::ApplyPose(*this, Pose);
-    UpdateVelocity();
+    bPosePending = true;
     return true;
+}
+
+void ARailwayTrain::ApplyTrainPose(const FTransform& Pose, bool bForceNotify)
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(Railway_ApplyTrainPose);
+    const bool bMoved = Railway::Placement::ApplyPose(*this, Pose);
+    UpdateVelocity();
+    if (bMoved || bForceNotify)
+    {
+        TRACE_CPUPROFILER_EVENT_SCOPE(Railway_OnTrainPoseUpdated);
+        OnTrainPoseUpdated(GetActorTransform());
+    }
+}
+
+void ARailwayTrain::CommitPendingPose()
+{
+    if (!bPosePending) return;
+    bPosePending = false;
+    FTransform Pose;
+    double TrackDistance;
+    int32 Section;
+    if (!SampleRoute(Distance, Section, TrackDistance, Pose))
+    {
+        FailRoute(FString::Printf(TEXT("Cannot sample active route at %.2f cm"), Distance));
+        return;
+    }
+    ApplyTrainPose(Pose);
+}
+
+bool ARailwayTrain::CanReverseFromTerminus() const
+{
+    return DriveMode == ERailwayDriveMode::Manual && BrakeInput == 0 &&
+        (ActivePlan.bCabReversed ? -DriveInput : DriveInput) < 0 && Distance > 0 && !ActivePlan.Sections.IsEmpty();
+}
+
+bool ARailwayTrain::CanSkipMotion() const
+{
+    if (Speed != 0 || bWaitingForRailwayData) return false;
+    const bool bTraction = DriveMode == ERailwayDriveMode::Manual && DriveInput != 0 && BrakeInput == 0;
+    switch (State)
+    {
+    case ERailwayState::Idle:
+    case ERailwayState::InvalidRoute:
+        return !bTraction;
+    case ERailwayState::Finished:
+        return !CanReverseFromTerminus();
+    case ERailwayState::Running:
+        // Even at zero speed a stop at the current distance must still be served.
+        if (DriveMode != ERailwayDriveMode::Manual || bTraction) return false;
+        return Distance < (ActivePlan.Stops.IsValidIndex(NextStop) ?
+            ActivePlan.Stops[NextStop].Distance : GetServiceEndDistance());
+    default:
+        return false;
+    }
+}
+
+void ARailwayTrain::SimulateMotion(double DeltaSeconds)
+{
+    TRACE_CPUPROFILER_EVENT_SCOPE(Railway_SimulateMotion);
+    TGuardValue<bool> Defer(bDeferringPose, true);
+    if (bWaitingForRailwayData)
+    {
+        if (!GetRailwayData()) return;
+        StartRoute();
+    }
+    if (State == ERailwayState::Finished && CanReverseFromTerminus())
+        SetState(ERailwayState::Running);
+    if (State == ERailwayState::Dwelling && !RefreshDwell()) return;
+
+    while (DeltaSeconds > 0)
+    {
+        // Consume a whole stationary interval at once. Keep the original substeps
+        // for the pre-departure threshold, departure and any remaining travel.
+        if (State == ERailwayState::Dwelling)
+        {
+            const bool bLastStop = ActivePlan.bFinishAtLastStop && NextStop == ActivePlan.Stops.Num();
+            const bool bWaitingForDriver = bPreLeaveSent && !bLastStop && DriveMode == ERailwayDriveMode::Manual &&
+                (DriveInput == 0 || BrakeInput > 0) && (NextStop != ActivePlan.Stops.Num() || Distance != GetRouteLength());
+            if (bWaitingForDriver || bLastStop ||
+                (Wait > DeltaSeconds && (bPreLeaveSent || Wait - DeltaSeconds > FMath::Max(0.f, PreStationLeaveTime))))
+            {
+                AdvanceDwell(DeltaSeconds);
+                break;
+            }
+        }
+        const double Dt = FMath::Min(DeltaSeconds, 1.0 / 60.0);
+        if (IsInService()) Step(Dt);
+        else if ((State == ERailwayState::Idle || State == ERailwayState::InvalidRoute) &&
+            (Speed != 0 || (DriveMode == ERailwayDriveMode::Manual && DriveInput != 0 && BrakeInput == 0)))
+        {
+            if (State == ERailwayState::InvalidRoute) SetState(ERailwayState::Idle);
+            StepFree(Dt);
+            if (State == ERailwayState::InvalidRoute) break;
+        }
+        else break;
+        DeltaSeconds -= Dt;
+    }
 }
 
 void ARailwayTrain::Tick(float DeltaSeconds)
@@ -424,43 +530,23 @@ void ARailwayTrain::Tick(float DeltaSeconds)
 #if WITH_EDITOR
     if (GetWorld()->WorldType == EWorldType::Editor)
     {
-        RefreshPreview();
+        RefreshPreview(false);
         return;
     }
 #endif
     if (HasAuthority())
     {
-        if (bWaitingForRailwayData && GetRailwayData())
+        if (CanSkipMotion())
         {
-            bWaitingForRailwayData = false;
-            StartRoute();
+            if (NotifiedStop == INDEX_NONE || NotifiedState != State) PublishMoveState(false);
+            return;
         }
-        // 行程结束后仍可沿现有计划退回。制动松开且驾驶员给反向牵引时才恢复运动。
-        if (State == ERailwayState::Finished && DriveMode == ERailwayDriveMode::Manual &&
-            (ActivePlan.bCabReversed ? -DriveInput : DriveInput) < 0.f && BrakeInput == 0.f && Distance > 0 && !ActivePlan.Sections.IsEmpty())
-            SetState(ERailwayState::Running);
-        if (State == ERailwayState::Dwelling && !RefreshDwell()) return;
-        // 权威模拟以至多 1/60 秒的子步推进，避免低帧率时越过站点。
-        double Left = DeltaSeconds;
-        while (Left > 0)
-        {
-            const double Dt = FMath::Min(Left, 1.0 / 60.0);
-            if (IsInService()) Step(Dt);
-            else if ((State == ERailwayState::Idle || State == ERailwayState::InvalidRoute) &&
-                (Speed != 0 || (DriveMode == ERailwayDriveMode::Manual && DriveInput != 0 && BrakeInput == 0)))
-            {
-                if (State == ERailwayState::InvalidRoute) SetState(ERailwayState::Idle);
-                StepFree(Dt);
-                if (State == ERailwayState::InvalidRoute) break;
-            }
-            else break;
-            Left -= Dt;
-        }
+        SimulateMotion(DeltaSeconds);
+        CommitPendingPose();
         PublishMoveState(false);
     }
     else
     {
         TickClientPresentation();
     }
-    UpdatePreviewRotation();
 }

@@ -2,6 +2,7 @@
 
 #include "Misc/AutomationTest.h"
 #include "Misc/ScopeExit.h"
+#include "Components/SceneComponent.h"
 #include "Engine/World.h"
 #include "GameFramework/PlayerController.h"
 #include "RailwayDispatchFixtures.h"
@@ -69,6 +70,112 @@ bool StartAt(ARailwayTrain* T, double Distance, FString& Error)
     FRailwayPlan Plan;
     return T->CompileRouteSettings(T->Route, Plan, Error) && T->RestartPreparedRouteAtDistance(Plan, Distance, Error);
 }
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRailwayBatchedMotion, "Railway.Driving.BatchedPoseAndRest",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRailwayBatchedMotion::RunTest(const FString&)
+{
+    // Drive inputs use RPCs. A bare CreateWorld has not initialized actors for ProcessEvent.
+    UE::Net::FTestWorlds Worlds;
+    auto* W = Worlds.Server.GetWorld();
+    auto* Data = MakeFork(*W);
+    auto* T = Railway::Tests::MakeTrain(*W, Data);
+    auto* PC = W->SpawnActor<APlayerController>();
+    FString Error;
+    if (!StartAt(T, 1000, Error)) { AddError(Error); return false; }
+    int32 Moves = 0;
+    const FDelegateHandle Handle = T->GetRootComponent()->TransformUpdated.AddLambda(
+        [&Moves](USceneComponent*, EUpdateTransformFlags, ETeleportType) { ++Moves; });
+    ON_SCOPE_EXIT { T->GetRootComponent()->TransformUpdated.Remove(Handle); };
+    T->Tick(.25f);
+    TestEqual(TEXT("Fifteen planned substeps move the root once"), Moves, 1);
+    TestTrue(TEXT("Substep acceleration and distance preserved"),
+        FMath::IsNearlyEqual(T->Distance, 1006., .001) && FMath::IsNearlyEqual(T->Speed, 45.f, .001f) &&
+        FMath::IsNearlyEqual(T->GetActorLocation().X, T->Distance, .01));
+    T->ServerSetDriveMode(ERailwayDriveMode::Manual);
+    T->ServerSetBrakeInput(1);
+    TestTrue(TEXT("Driver RPCs reached the train"), T->DriveMode == ERailwayDriveMode::Manual && T->BrakeInput == 1);
+    T->Tick(.5f);
+    Moves = 0;
+    T->Tick(.5f);
+    TestEqual(TEXT("Stationary service does not move the root"), Moves, 0);
+    TestEqual(TEXT("Train stopped under braking"), T->Speed, 0.f);
+    TestTrue(TEXT("Root velocity is cleared"), T->GetRootComponent()->ComponentVelocity.IsZero());
+    T->ServerSetDriveInput(1);
+    T->ServerSetBrakeInput(0);
+    T->Tick(.25f);
+    TestTrue(TEXT("Releasing brake resumes motion"), Moves == 1 && T->Speed > 0);
+    if (!T->ApplyPlayerPlanCommand(PC, DrivingCommand(T, ERailwayPlanAction::CancelRoute), Error))
+    { AddError(Error); return false; }
+    Moves = 0;
+    T->Tick(.25f);
+    TestTrue(TEXT("Free driving also commits once"), T->State == ERailwayState::Idle && Moves == 1);
+
+    T->ServerSetDriveMode(ERailwayDriveMode::Automatic);
+    T->PreStationLeaveTime = .5f;
+    if (!StartAt(T, 5000, Error)) { AddError(Error); return false; }
+    Moves = 0;
+    T->Tick(.5f);
+    TestTrue(TEXT("Dwelling consumes only time after arrival"), T->State == ERailwayState::Dwelling &&
+        FMath::IsNearlyEqual(T->Wait, 1.5 + 1.0 / 60, .0001) && !T->HasSentPreLeave());
+    T->Tick(1.2f);
+    TestTrue(TEXT("Warning threshold retained while parked"), Moves == 0 && T->HasSentPreLeave() && T->Wait > 0);
+    T->Tick(.5f);
+    TestTrue(TEXT("Departure uses remaining substeps in the same frame"),
+        T->State == ERailwayState::Running && T->Distance > 5000 && Moves == 1);
+    if (!StartAt(T, 10000, Error)) { AddError(Error); return false; }
+    T->Tick(.1f);
+    Moves = 0;
+    T->Tick(.25f);
+    TestTrue(TEXT("Finished service rests"), T->State == ERailwayState::Finished && Moves == 0);
+    T->ServerSetDriveMode(ERailwayDriveMode::Manual);
+    T->ServerSetDriveInput(-1);
+    T->Tick(.25f);
+    TestTrue(TEXT("Reverse throttle wakes a finished train"),
+        T->State == ERailwayState::Running && T->Speed < 0 && Moves == 1);
+    return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRailwayParkedReplication, "Railway.Driving.ParkedReplication",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FRailwayParkedReplication::RunTest(const FString&)
+{
+    UE::Net::FTestWorlds Worlds;
+    if (!TestTrue(TEXT("Connect to parked train"), Worlds.CreateAndConnectClient())) return false;
+    auto* Server = Worlds.Server.GetWorld();
+    auto* Client = Worlds.Clients[0].GetWorld();
+    auto* Data = MakeFork(*Server);
+    Client->SpawnActor<ARailwayDataActor>()->Network = Data->Network;
+    auto* T = Railway::Tests::MakeTrain(*Server, Data);
+    T->SnapshotRateHz = 1;
+    T->ServerSetDriveMode(ERailwayDriveMode::Manual);
+    FString Error;
+    if (!StartAt(T, 1000, Error)) { AddError(Error); return false; }
+    ARailwayTrain* Proxy = nullptr;
+    if (!TestTrue(TEXT("Initial position reaches client"), Worlds.TickUntil([&]
+    {
+        Proxy = Railway::Tests::OnlyTrain(*Client);
+        return Proxy && FMath::IsNearlyEqual(Proxy->Distance, 1000., .01);
+    }, 180))) return false;
+    T->ServerSetDriveInput(1);
+    if (!TestTrue(TEXT("Throttle wakes motion"), Worlds.TickUntil([&]{ return T->Speed > 20; }, 60))) return false;
+    T->ServerSetBrakeInput(1);
+    if (!TestTrue(TEXT("A stop between snapshots reaches client"), Worlds.TickUntil([&]
+    {
+        return T->Speed == 0 && T->Distance > 1000 && Proxy->Speed == 0 &&
+            Proxy->GetActorLocation().Equals(T->GetActorLocation(), .01);
+    }, 180))) return false;
+    const double RestTime = T->TrainMoveState.ServerTime;
+    Worlds.TickAllUntil([]{ return false; }, .05f, 24);
+    TestEqual(TEXT("No repeated parked snapshots"), T->TrainMoveState.ServerTime, RestTime);
+    T->ServerSetBrakeInput(0);
+    return TestTrue(TEXT("Replication resumes after resting"), Worlds.TickUntil([&]
+    {
+        return Proxy->Speed > 0 && Proxy->Distance > 1000;
+    }, 180));
 }
 
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FRailwayReverseMotion, "Railway.Driving.ReverseDestination",

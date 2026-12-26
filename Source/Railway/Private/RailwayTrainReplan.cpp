@@ -301,8 +301,17 @@ bool ARailwayTrain::ReplacePreparedRoute(const FRailwayPlan& Plan, FString& OutE
 
 bool ARailwayTrain::ContinuePreparedPlan(FRailwayPreparedPlan&& Prepared, bool bMatchServedStops, FString& OutError)
 {
+    // Arrival delegates can replan before this frame's root transform has been applied.
+    FTransform CurrentPose = GetActorTransform();
+    int32 CurrentSection;
+    double TrackDistance;
+    if (bPosePending && !SampleRoute(Distance, CurrentSection, TrackDistance, CurrentPose))
+    {
+        OutError = TEXT("Cannot sample the current train position");
+        return false;
+    }
     if (Prepared.StartPose.ContainsNaN() ||
-        FVector::Dist(Prepared.StartPose.GetLocation(), GetActorLocation()) > Railway::Routing::JunctionToleranceCm)
+        FVector::Dist(Prepared.StartPose.GetLocation(), CurrentPose.GetLocation()) > Railway::Routing::JunctionToleranceCm)
     {
         OutError = TEXT("Replacement would move the train off its current position");
         return false;
@@ -316,7 +325,7 @@ bool ARailwayTrain::ContinuePreparedPlan(FRailwayPreparedPlan&& Prepared, bool b
     }
 
     // Choose the cab end once for the new route. Never rotate the body to reverse travel.
-    bool bFlipCab = FVector::DotProduct(GetActorForwardVector(), Prepared.StartPose.GetRotation().GetForwardVector()) < 0.0;
+    bool bFlipCab = FVector::DotProduct(CurrentPose.GetRotation().GetForwardVector(), Prepared.StartPose.GetRotation().GetForwardVector()) < 0.0;
     const auto& N = Prepared.Data->Network;
     const auto& NewEdge = N.Edges[Prepared.Plan.Sections[Prepared.StartSection].Leg.EdgeIndex];
     int32 CabEdge;

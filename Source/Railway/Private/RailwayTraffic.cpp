@@ -138,6 +138,17 @@ void URailwayWorldSubsystem::RefreshTraffic(const ARailwayTrain* Requester, int3
         if (auto* T = Trains[0].Get()) T->TrafficRemaining = DBL_MAX;
         return;
     }
+    // No moving train needs a braking corridor. If a driver starts later in
+    // this frame, PrepareMovement will rebuild it including all parked trains.
+    if (!Requester && !Trains.ContainsByPredicate([this](const auto& Weak)
+    {
+        const ARailwayTrain* Train = Weak.Get();
+        return Train && TravelDirection(*Train, FrameSeconds) != 0;
+    }))
+    {
+        bTrafficDirty = true;
+        return;
+    }
     TMap<const ARailwayDataActor*, TArray<FTrafficTrain>> Networks;
     // GetCabEdge may execute a Blueprint preview override on an unplaced train.
     // Iterate a snapshot so a spawn/destroy callback cannot invalidate the registry iterator.

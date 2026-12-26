@@ -28,7 +28,7 @@ public:
 #if WITH_EDITOR
     virtual bool ShouldTickIfViewportsOnly() const override { return true; }
     virtual void OnConstruction(const FTransform& Transform) override;
-    void RefreshPreview();
+    void RefreshPreview(bool bForceNotify = true);
 #endif
     virtual void BeginPlay() override;
     virtual void EndPlay(const EEndPlayReason::Type Reason) override;
@@ -242,7 +242,12 @@ public:
     UFUNCTION(BlueprintNativeEvent, Category="Railway|Editor")
     bool GetPreviewLocation(FRailwayLeg& PreviewLeg, double& TrackDistance) const;
 
-    // If your train is stay horizontal, update here.
+    /** Called after applying the train's world pose. Adjust child components here, leaving the train root on the rail.
+     *  The default implementation calls UpdatePreviewRotation for existing train Blueprints. */
+    UFUNCTION(BlueprintNativeEvent, Category="Railway|Motion", meta=(ForceAsFunction))
+    void OnTrainPoseUpdated(const FTransform& TrainTransform);
+
+    /** Compatibility hook for existing train Blueprints. New trains can override OnTrainPoseUpdated. */
     UFUNCTION(BlueprintNativeEvent, Category="Railway|Editor")
     bool UpdatePreviewRotation();
     
@@ -326,6 +331,7 @@ private:
     void PublishMoveState(bool bForce);
     void TickClientPresentation();
     FRailwayMoveBuffer MoveBuffer;
+    bool bClientPresentationPending = false;
     // 客户端当前显示姿态所属的计划版本。
     uint32 PresentedPlanRevision = 0;
     uint32 TimetableUpdateSerial = 0;
@@ -366,7 +372,15 @@ private:
     void ActivatePlan(FRailwayPreparedPlan&& Prepared, int32 StopCursor, ERailwayState NewState);
     bool ContinuePreparedPlan(FRailwayPreparedPlan&& Prepared, bool bMatchServedStops, FString& OutError);
     bool FailRoute(const FString& Reason);
-    bool UpdatePose();
+    // Substeps maintain route occupancy. Only the final sample moves the component hierarchy.
+    bool bDeferringPose = false;
+    bool bPosePending = false;
+    bool UpdateRouteSection();
+    void ApplyTrainPose(const FTransform& Pose, bool bForceNotify = false);
+    void CommitPendingPose();
+    bool CanReverseFromTerminus() const;
+    bool CanSkipMotion() const;
+    void SimulateMotion(double DeltaSeconds);
 
     // 消耗停站时间后，剩余的子步时间可继续用于行驶。委托换线后立即中止旧子步。
     bool AdvanceDwell(double& DeltaSeconds);

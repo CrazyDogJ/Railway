@@ -283,7 +283,8 @@ void ARailwayTrain::StepFree(double Dt)
         if (!SetFreeEdge(CabEdge, N.Edges[Exit].StartDistance) || GetRouteLength() <= 0)
         { FailRoute(TEXT("Invalid free-driving span")); return; }
     }
-    UpdatePose();
+    // SetFreeEdge already maintains Leg and Distance, including reverse junction crossings.
+    bPosePending = true;
 }
 
 // A new route often begins exactly under the train. If the train still has velocity

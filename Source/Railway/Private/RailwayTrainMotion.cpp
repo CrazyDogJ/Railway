@@ -73,10 +73,10 @@ bool ARailwayTrain::RefreshDwell()
     if (!ActivePlan.Sections.IsValidIndex(Leg)) return FailRoute(TEXT("Missing occupied section"));
     const ARailwayDataActor* Data = GetRailwayData();
     if (!Data || Data->Network.BuildId != ActivePlan.BuildId) return FailRoute(TEXT("Missing active railway network"));
-    FRailwayStation Station;
     if (!ActivePlan.Stops.IsValidIndex(NextStop - 1) ||
-        !ResolvePlannedStop(ActivePlan.Stops[NextStop - 1], Station))
+        !Data->Network.Stations.IsValidIndex(ActivePlan.Stops[NextStop - 1].StationIndex))
         return FailRoute(TEXT("Occupied station was removed, moved or became invalid"));
+    const FRailwayStation& Station = Data->Network.Stations[ActivePlan.Stops[NextStop - 1].StationIndex].Definition;
     CurrentStation = Station.Name;
     Wait = FMath::Max(0.0, Station.DwellSeconds - ElapsedDwell);
     return true;
@@ -198,6 +198,11 @@ void ARailwayTrain::Step(double DeltaSeconds)
         Speed = 0.f;
     }
     // 倒车是沿既有行程退行。到达起点后保持可驾驶，已服务站次的游标保持原值。
-    if (UpdatePose() && bAtTarget && !bBacking && ActivePlan.NetworkRevision == Revision)
+    if (Travel == 0 && !bAtTarget)
+    {
+        if (Magnitude != 0 && Speed == 0 && !bPosePending) UpdateVelocity();
+        return;
+    }
+    if (UpdateRouteSection() && bAtTarget && !bBacking && ActivePlan.NetworkRevision == Revision)
         ArriveAtTarget(Revision);
 }
